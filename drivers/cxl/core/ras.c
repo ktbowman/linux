@@ -94,6 +94,75 @@ static void cxl_cper_prot_err_work_fn(struct work_struct *work)
 static DECLARE_WORK(cxl_cper_prot_err_work, cxl_cper_prot_err_work_fn);
 
 /*
+ * pci_save_state() on an unreachable device snapshots 0xffffffff into
+ * saved_config_space[]/saved_cap_space, which a later pci_restore_state()
+ * programs back.  pci_channel_offline() misses sysfs-removed devices, so
+ * also probe presence.
+ */
+static bool cxl_proto_irqs_reachable(struct pci_dev *pdev)
+{
+	return pcie_aer_is_native(pdev) && !pci_channel_offline(pdev) &&
+	       pci_device_is_present(pdev);
+}
+
+static void cxl_unmask_proto_interrupts(struct device *dev)
+{
+	struct pci_dev *pdev;
+
+	if (!dev || !dev_is_pci(dev))
+		return;
+
+	pdev = to_pci_dev(dev);
+	if (!cxl_proto_irqs_reachable(pdev))
+		return;
+
+	pm_runtime_resume_and_get(&pdev->dev);
+	pci_dev_lock(pdev);
+	pci_aer_unmask_internal_errors(pdev);
+	pci_save_state(pdev);
+	pci_dev_unlock(pdev);
+	pm_runtime_put(&pdev->dev);
+}
+
+static void cxl_mask_proto_interrupts(struct device *dev)
+{
+	struct pci_dev *pdev;
+
+	if (!dev || !dev_is_pci(dev))
+		return;
+
+	pdev = to_pci_dev(dev);
+	if (!cxl_proto_irqs_reachable(pdev))
+		return;
+
+	pm_runtime_resume_and_get(&pdev->dev);
+	pci_dev_lock(pdev);
+	pci_aer_mask_internal_errors(pdev);
+	pci_save_state(pdev);
+	pci_dev_unlock(pdev);
+	pm_runtime_put(&pdev->dev);
+}
+
+/**
+ * cxl_mask_proto_irqs() - Mask CXL protocol errors on a PCI device
+ * @data: PCI device (struct device) whose internal errors were unmasked
+ *
+ * The CXL port may outlive the PCI device hosting it.  A device reference
+ * is held at registration and released here after masking internal
+ * errors.
+ *
+ * Context: devres release action called during driver unbind or device
+ *          removal. Must not sleep or allocate memory.
+ */
+static void cxl_mask_proto_irqs(void *data)
+{
+	struct device *dev = data;
+
+	cxl_mask_proto_interrupts(dev);
+	put_device(dev);
+}
+
+/*
  * Teardown helper for devm_cxl_iomap_block() mappings.  devres unmaps the
  * IO region but the cached __iomem pointer stays stale while the port or
  * dport driver remains bound (switch port rebind, devres group rollback).
@@ -112,15 +181,36 @@ static void cxl_dport_map_ras(struct cxl_dport *dport)
 	struct cxl_register_map *map = &dport->reg_map;
 	struct device *dev = dport->dport_dev;
 
-	if (!map->component_map.ras.valid)
+	if (!map->component_map.ras.valid) {
 		dev_dbg(dev, "RAS registers not found\n");
-	else if (cxl_map_component_regs(map, &dport->regs.component,
-					BIT(CXL_CM_CAP_CAP_ID_RAS)))
+		return;
+	}
+
+	if (cxl_map_component_regs(map, &dport->regs.component,
+				   BIT(CXL_CM_CAP_CAP_ID_RAS))) {
 		dev_dbg(dev, "Failed to map RAS capability.\n");
-	else if (devm_add_action_or_reset(dport_to_host(dport),
-					 cxl_drop_ras_ptr,
-					 &dport->regs.component.ras))
-		dev_warn(dev, "failed to register RAS teardown\n");
+		return;
+	}
+
+	if (devm_add_action_or_reset(dport_to_host(dport),
+				     cxl_drop_ras_ptr,
+				     &dport->regs.component.ras)) {
+		dev_warn(dev, "failed to register RAS teardown; CXL RAS reporting disabled\n");
+		dport->regs.component.ras = NULL;
+		return;
+	}
+
+	if (!dev_is_pci(dev))
+		return;
+
+	get_device(dev);
+	if (devm_add_action_or_reset(dport_to_host(dport),
+				     cxl_mask_proto_irqs, dev)) {
+		dev_warn(dev, "failed to defer CXL proto-irq mask; CXL protocol error reporting disabled\n");
+		dport->regs.component.ras = NULL;
+		return;
+	}
+	cxl_unmask_proto_interrupts(dev);
 }
 
 /**
@@ -139,6 +229,7 @@ void devm_cxl_dport_ras_setup(struct cxl_dport *dport)
 void devm_cxl_port_ras_setup(struct cxl_port *port)
 {
 	struct cxl_register_map *map = &port->reg_map;
+	struct device *dev;
 
 	if (!map->component_map.ras.valid) {
 		dev_dbg(&port->dev, "RAS registers not found\n");
@@ -147,12 +238,29 @@ void devm_cxl_port_ras_setup(struct cxl_port *port)
 
 	map->host = &port->dev;
 	if (cxl_map_component_regs(map, &port->regs,
-				   BIT(CXL_CM_CAP_CAP_ID_RAS)))
+				   BIT(CXL_CM_CAP_CAP_ID_RAS))) {
 		dev_dbg(&port->dev, "Failed to map RAS capability\n");
-	else if (devm_add_action_or_reset(&port->dev, cxl_drop_ras_ptr,
-					 &port->regs.ras))
+		return;
+	}
+	if (devm_add_action_or_reset(&port->dev, cxl_drop_ras_ptr,
+				     &port->regs.ras)) {
 		dev_warn(&port->dev,
 			 "failed to register RAS teardown; CXL protocol error reporting disabled\n");
+		return;
+	}
+
+	dev = is_cxl_endpoint(port) ? port->uport_dev->parent : port->uport_dev;
+	if (!dev_is_pci(dev))
+		return;
+
+	get_device(dev);
+	if (devm_add_action_or_reset(&port->dev, cxl_mask_proto_irqs, dev)) {
+		dev_warn(&port->dev,
+			 "failed to defer CXL proto-irq mask; CXL protocol error reporting disabled\n");
+		port->regs.ras = NULL;
+		return;
+	}
+	cxl_unmask_proto_interrupts(dev);
 }
 EXPORT_SYMBOL_NS_GPL(devm_cxl_port_ras_setup, "CXL");
 
