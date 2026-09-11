@@ -1330,8 +1330,27 @@ static void pci_aer_handle_error(struct pci_dev *dev, struct aer_err_info *info)
 
 static void handle_error_source(struct pci_dev *dev, struct aer_err_info *info)
 {
-	if (is_cxl_error(dev, info))
+	if (is_cxl_error(dev, info)) {
+
+		/* An RCEC conveying only CXL errors doesn't fail */
+		if (pci_pcie_type(dev) == PCI_EXP_TYPE_RC_EC &&
+		    is_aer_cxl_only_error(info)) {
+			int aer = dev->aer_cap;
+
+			if (info->severity == AER_CORRECTABLE)
+				pci_write_config_dword(dev, aer + PCI_ERR_COR_STATUS,
+						       info->status);
+			else
+				pci_write_config_dword(dev, aer + PCI_ERR_UNCOR_STATUS,
+						       info->status);
+
+			cxl_forward_error(dev, info);
+			pcie_clear_device_status(dev);
+			return;
+		}
+
 		cxl_forward_error(dev, info);
+	}
 
 	pci_aer_handle_error(dev, info);
 }
