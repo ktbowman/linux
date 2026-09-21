@@ -320,10 +320,21 @@ int aer_inject(struct aer_error_inj *einj)
 	dev = pci_get_domain_bus_and_slot(einj->domain, einj->bus, devfn);
 	if (!dev)
 		return -ENODEV;
-	rpdev = pcie_find_root_port(dev);
-	/* If Root Port not found, try to find an RCEC */
-	if (!rpdev)
-		rpdev = dev->rcec;
+	/*
+	 * Errors are reported through the Root Port, or through the RCEC for
+	 * Root Complex Integrated Endpoints. An RCEC is itself on the root
+	 * bus, so pcie_find_root_port() returns NULL for it, and rcec is only
+	 * populated on the RCiEPs below it, not on the RCEC itself. Use the
+	 * RCEC as its own reporting device so it can be an injection target.
+	 */
+	if (pci_pcie_type(dev) == PCI_EXP_TYPE_RC_EC) {
+		rpdev = dev;
+	} else {
+		rpdev = pcie_find_root_port(dev);
+		/* If Root Port not found, try to find an RCEC */
+		if (!rpdev)
+			rpdev = dev->rcec;
+	}
 	if (!rpdev) {
 		pci_err(dev, "Neither Root Port nor RCEC found\n");
 		ret = -ENODEV;
