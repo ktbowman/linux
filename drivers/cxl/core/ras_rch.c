@@ -231,6 +231,13 @@ static bool cxl_rch_get_aer_info(void __iomem *aer_base,
 	return true;
 }
 
+static void __iomem *to_aer_base(struct device *dev, void __iomem *real_base)
+{
+	void __iomem *einj = to_einj_aer_base(dev);
+
+	return einj ?: real_base;
+}
+
 /*
  * Hand the Downstream Port's non-protocol AER status to the RCD's error
  * handler, the way aer_cxl_rch.c did before the RCH handling moved here.
@@ -314,7 +321,9 @@ static void cxl_rch_rciep_dport(struct pci_dev *pdev, struct cxl_port *port,
 	dport = cxl_pci_find_dport(pdev, port);
 	if (!dport)
 		return;
-	if (!cxl_rch_get_aer_info(dport->regs.dport_aer, &aer_regs))
+	if (!cxl_rch_get_aer_info(to_aer_base(dport->dport_dev,
+					      dport->regs.dport_aer),
+				  &aer_regs))
 		return;
 
 	cxl_handle_rdport_errors(port, dport, &aer_regs, severity);

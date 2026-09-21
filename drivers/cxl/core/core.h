@@ -98,6 +98,7 @@ int cxl_send_cmd(struct cxl_mailbox *cxl_mbox, struct cxl_send_command __user *s
 void __iomem *devm_cxl_iomap_block(struct device *dev, resource_size_t addr,
 				   resource_size_t length);
 
+extern struct dentry *cxl_debugfs;
 struct dentry *cxl_debugfs_create_dir(const char *dir);
 int cxl_dpa_set_part(struct cxl_endpoint_decoder *cxled,
 		     enum cxl_partition_mode mode);
@@ -180,6 +181,7 @@ static inline struct device *dport_to_host(struct cxl_dport *dport)
 {
 	return cxl_port_dport_host(dport->port);
 }
+
 #ifdef CONFIG_CXL_RAS
 void cxl_ras_init(void);
 void cxl_ras_exit(void);
@@ -197,6 +199,24 @@ void __iomem *to_ras_base(struct cxl_port *port, struct cxl_dport *dport);
 void cxl_drop_ras_ptr(void *data);
 void devm_cxl_dport_ras_setup(struct cxl_dport *dport);
 void cxl_rch_walk_rcieps(struct pci_dev *rcec, int severity);
+#ifdef CONFIG_CXL_RAS_DEBUGFS
+void __iomem *to_einj_ras_base(struct cxl_port *port, struct cxl_dport *dport);
+void __iomem *to_einj_aer_base(struct device *dev);
+void cxl_ras_einj_init(void);
+void cxl_ras_einj_exit(void);
+#else
+static inline void cxl_ras_einj_init(void) { }
+static inline void cxl_ras_einj_exit(void) { }
+static inline void __iomem *to_einj_ras_base(struct cxl_port *port,
+					     struct cxl_dport *dport)
+{
+	return NULL;
+}
+static inline void __iomem *to_einj_aer_base(struct device *dev)
+{
+	return NULL;
+}
+#endif /* CONFIG_CXL_RAS_DEBUGFS */
 #else
 static inline void cxl_ras_init(void) { }
 static inline void cxl_ras_exit(void) { }

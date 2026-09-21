@@ -238,6 +238,19 @@ config CXL_RAS
 	def_bool y
 	depends on ACPI_APEI_GHES && PCIEAER && CXL_BUS
 
+config CXL_RAS_DEBUGFS
+	bool "CXL: Protocol error injection debugfs interface"
+	depends on CXL_RAS
+	depends on PCIEAER_INJECT=y
+	depends on DEBUG_FS
+	help
+	  Enable the debugfs interface for injecting simulated CXL protocol
+	  errors. It requires the built-in AER error injection driver, and it
+	  makes cxl_core depend on that driver, so keep it off on production
+	  systems.
+
+	  If unsure say 'n'.
+
 config CXL_ATL
 	def_bool y
 	depends on CXL_REGION
