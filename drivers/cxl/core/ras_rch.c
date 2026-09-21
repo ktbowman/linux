@@ -159,6 +159,13 @@ static bool cxl_get_rch_aer_info(void __iomem *aer_base,
 	return true;
 }
 
+static void __iomem *to_aer_base(struct device *dev, void __iomem *real_base)
+{
+	void __iomem *einj = to_einj_aer_base(dev);
+
+	return einj ?: real_base;
+}
+
 static void cxl_handle_rdport_errors(struct pci_dev *pdev,
 				       struct cxl_port *port,
 				       struct cxl_dport *dport,
@@ -233,12 +240,13 @@ static void cxl_handle_rdport_errors(struct pci_dev *pdev,
 }
 
 /**
- * cxl_get_rcd_aer_info - Read RCD config-space AER registers
+ * cxl_get_rcd_aer_info - Read RCD AER registers
  * @pdev: the RCD PCI device
  * @aer_regs: output — populated with AER register snapshot on success
  *
  * Pure reader: snapshots the AER capability registers from PCI config
- * space and checks whether any unmasked internal errors are present.
+ * space, or from the einj slot when an injection is armed for @pdev,
+ * and checks whether any unmasked internal errors are present.
  *
  * Returns: true if any unmasked internal error is present, false otherwise.
  */
@@ -248,10 +256,34 @@ static bool cxl_get_rcd_aer_info(struct pci_dev *pdev,
 	int aer = pdev->aer_cap;
 	u32 cor_internal, uncor_internal;
 	unsigned int i, tlp_len;
+	void __iomem *einj;
 	bool flit;
 
 	if (!aer)
 		return false;
+
+	/*
+	 * Under injection the RCD's AER state comes from the einj slot
+	 * rather than config space, matching the Downstream Port path.
+	 * An RCD injection arms the RCD itself, so match on &pdev->dev.
+	 * The slot is not disarmed here. The RAS consumer disarms it.
+	 */
+	einj = to_einj_aer_base(&pdev->dev);
+	if (einj) {
+		__le32 raw[PCIE_AER_CAP_HW_SIZE / sizeof(__le32)];
+
+		for (int n = 0; n < ARRAY_SIZE(raw); n++)
+			raw[n] = cpu_to_le32(readl(einj + n * sizeof(u32)));
+
+		aer_cap_regs_unpack(aer_regs, raw, sizeof(raw));
+
+		cor_internal = aer_regs->cor_status & ~aer_regs->cor_mask &
+			       PCI_ERR_COR_INTERNAL;
+		uncor_internal = aer_regs->uncor_status &
+				 ~aer_regs->uncor_mask & PCI_ERR_UNC_INTN;
+
+		return cor_internal || uncor_internal;
+	}
 
 	memset(aer_regs, 0, sizeof(*aer_regs));
 
@@ -402,7 +434,8 @@ int cxl_handle_rch_rcd_errors(struct pci_dev *pdev, void *data)
 
 	scoped_guard(device, cxl_port_dport_host(port)) {
 		dport = cxl_pci_find_dport(pdev, port);
-		if (dport && cxl_get_rch_aer_info(dport->regs.dport_aer,
+		if (dport && cxl_get_rch_aer_info(to_aer_base(dport->dport_dev,
+							      dport->regs.dport_aer),
 						  &rdport_aer_regs))
 			cxl_handle_rdport_errors(pdev, port, dport,
 						 &rdport_aer_regs);

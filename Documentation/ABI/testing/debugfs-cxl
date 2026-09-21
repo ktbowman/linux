@@ -155,3 +155,48 @@ Description:
 		injection can be found by reading from einj_types. If the dport
 		was enumerated in RCH mode, a CXL 1.1 error is injected, otherwise
 		a CXL 2.0 error is injected.
+
+What:		/sys/kernel/debug/cxl/aer_einj_inject
+Date:		August, 2026
+KernelVersion:	v7.4
+Contact:	linux-cxl@vger.kernel.org
+Description:
+		(RW) Injects a simulated CXL protocol error to exercise the
+		kernel CXL RAS handling paths. Unlike einj_inject this does
+		not require platform firmware support: the AER event is
+		raised by the PCIe AER software injector and the RAS
+		Capability registers are emulated in software, so no error is
+		delivered to hardware. The normal handlers still run, so they
+		may clear real latched AER status, clear Device Status, or
+		drive AER recovery, including a secondary bus reset.
+
+		Reading the file returns the expected input format. Writing
+		takes:
+
+			<SBDF> <UCE|CE> <aer_status> <ras_status> [RCH]
+
+		where <SBDF> is the target device in DDDD:BB:DD.F form,
+		UCE|CE selects an uncorrectable or correctable error, and
+		<aer_status> and <ras_status> are hexadecimal values applied
+		to the emulated AER and CXL RAS status registers. The
+		optional RCH keyword targets the RCH Downstream Port
+		associated with a Restricted CXL Device rather than the
+		device itself.
+
+		The CXL internal error bit (PCI_ERR_UNC_INTN for UCE,
+		PCI_ERR_COR_INTERNAL for CE) marks the event as a CXL
+		protocol error and is set automatically, so it need not be
+		included in <aer_status>. Ex.
+
+			echo "0000:0f:00.0 UCE 00000000 00000002" > \
+				/sys/kernel/debug/cxl/aer_einj_inject
+
+		Targets may be Root Ports, Upstream or Downstream Switch
+		Ports, Endpoints, or RCH Downstream Ports. One injection is
+		in flight at a time. An uncorrectable error whose
+		<ras_status> has a bit inside
+		CXL_RAS_UNCORRECTABLE_STATUS_MASK panics the kernel by
+		design, so the example above takes the machine down. This
+		file is only present when the PCIe AER injection code is
+		reachable from cxl_core, and is for debugging and testing
+		only.

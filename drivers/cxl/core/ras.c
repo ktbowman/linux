@@ -198,8 +198,14 @@ EXPORT_SYMBOL_NS_GPL(devm_cxl_port_ras_setup, "CXL");
 
 void __iomem *to_ras_base(struct cxl_port *port, struct cxl_dport *dport)
 {
+	void __iomem *einj;
+
 	if (!port)
 		return NULL;
+
+	einj = to_einj_ras_base(port, dport);
+	if (einj)
+		return einj;
 
 	if (dport)
 		return dport->regs.ras;
@@ -444,6 +450,7 @@ void cxl_ras_init(void)
 	cxl_cper_register_prot_err_work(&cxl_cper_prot_err_work);
 	cxl_register_proto_err_work(&cxl_proto_err_work,
 				    cxl_proto_err_do_flush);
+	cxl_ras_einj_init();
 }
 
 void cxl_ras_exit(void)
@@ -451,4 +458,5 @@ void cxl_ras_exit(void)
 	cxl_unregister_proto_err_work();
 	cxl_cper_unregister_prot_err_work();
 	cxl_unenroll_rcec_all();
+	cxl_ras_einj_exit();
 }

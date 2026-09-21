@@ -98,6 +98,7 @@ int cxl_send_cmd(struct cxl_mailbox *cxl_mbox, struct cxl_send_command __user *s
 void __iomem *devm_cxl_iomap_block(struct device *dev, resource_size_t addr,
 				   resource_size_t length);
 
+extern struct dentry *cxl_debugfs;
 struct dentry *cxl_debugfs_create_dir(const char *dir);
 int cxl_dpa_set_part(struct cxl_endpoint_decoder *cxled,
 		     enum cxl_partition_mode mode);
@@ -180,6 +181,11 @@ static inline struct device *dport_to_host(struct cxl_dport *dport)
 {
 	return cxl_port_dport_host(dport->port);
 }
+
+#define CXL_AER_CAP_SIZE (PCI_ERR_HEADER_LOG + \
+			  PCIE_STD_NUM_TLP_HEADERLOG * sizeof(u32))
+#define CXL_AER_CAP_SIZE_U32 (CXL_AER_CAP_SIZE / sizeof(u32))
+
 #ifdef CONFIG_CXL_RAS
 void cxl_ras_init(void);
 void cxl_ras_exit(void);
@@ -197,6 +203,10 @@ void __iomem *to_ras_base(struct cxl_port *port, struct cxl_dport *dport);
 void devm_cxl_dport_ras_setup(struct cxl_dport *dport);
 int cxl_handle_rch_rcd_errors(struct pci_dev *dev, void *data);
 void cxl_handle_pdev_proto_error(struct pci_dev *pdev, int severity);
+void __iomem *to_einj_ras_base(struct cxl_port *port, struct cxl_dport *dport);
+void __iomem *to_einj_aer_base(struct device *dev);
+void cxl_ras_einj_init(void);
+void cxl_ras_einj_exit(void);
 #else
 static inline void cxl_ras_init(void) { }
 static inline void cxl_ras_exit(void) { }
