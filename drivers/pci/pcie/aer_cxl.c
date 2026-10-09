@@ -98,7 +98,7 @@ static int __init cxl_proto_err_kfifo_init(void)
 subsys_initcall(cxl_proto_err_kfifo_init);
 
 /* Status bits masked in the AER Mask register are ignored */
-bool is_aer_internal_error(struct aer_err_info *info)
+static bool is_aer_internal_error(struct aer_err_info *info)
 {
 	u32 status = info->status & ~info->mask;
 
@@ -110,12 +110,11 @@ bool is_aer_internal_error(struct aer_err_info *info)
 
 bool is_cxl_error(struct pci_dev *pdev, struct aer_err_info *info)
 {
-	if (!info || !info->is_cxl)
+	if (!info || !is_aer_internal_error(info))
 		return false;
 
 	switch (pci_pcie_type(pdev)) {
 	case PCI_EXP_TYPE_RC_EC:
-		/* RCEC lacks a Flex Bus DVSEC, so use CXL enrollment instead */
 		return is_cxl_enrolled_rcec(pdev);
 	case PCI_EXP_TYPE_ENDPOINT:
 	case PCI_EXP_TYPE_ROOT_PORT:
