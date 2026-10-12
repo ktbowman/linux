@@ -82,11 +82,11 @@ static bool cxl_rch_get_aer_info(void __iomem *aer_base,
 	return true;
 }
 
-void cxl_handle_rdport_errors(struct cxl_dev_state *cxlds)
+void cxl_handle_rdport_errors(struct pci_dev *pdev)
 {
-	struct pci_dev *pdev = to_pci_dev(cxlds->dev);
 	struct aer_capability_regs aer_regs, uncor_regs;
 	u32 cor_status, cor_mask, raw_uncor, print_uncor;
+	u32 cor_proto, uncor_proto;
 	struct cxl_dport *dport;
 
 	struct cxl_port *port __free(put_cxl_port) =
@@ -114,10 +114,23 @@ void cxl_handle_rdport_errors(struct cxl_dev_state *cxlds)
 	raw_uncor = uncor_regs.uncor_status & ~uncor_regs.uncor_mask;
 	print_uncor = raw_uncor;
 
+	/*
+	 * Only the internal-error bits carry a CXL protocol error (CXL
+	 * r4.0 12.2.1.1). The RCRB AER block holds the Downstream Port's
+	 * full PCIe status, so a PCIe uncorrectable error on the RCH link
+	 * is not CXL's to handle and must not reach the CXL panic policy.
+	 * Every bit is still read, logged and W1C-cleared; only the
+	 * protocol-error dispatch is narrowed.
+	 */
+	cor_proto = cor_status & ~cor_mask & PCI_ERR_COR_INTERNAL;
+	uncor_proto = raw_uncor & PCI_ERR_UNC_INTN;
+
 	/* Handle CE and UCE errors independently, in the same pass */
 	if (cor_status & ~cor_mask) {
 		pci_print_aer(pdev, AER_CORRECTABLE, &aer_regs);
-		cxl_handle_cor_ras(&cxlds->cxlmd->dev, dport->regs.ras);
+
+		if (cor_proto)
+			cxl_handle_cor_ras(dport->dport_dev, dport->regs.ras);
 
 		if (cor_status & ~cor_mask & PCI_ERR_COR_ADV_NFAT) {
 			/*
@@ -149,6 +162,6 @@ void cxl_handle_rdport_errors(struct cxl_dev_state *cxlds)
 		pci_print_aer(pdev, severity, &uncor_regs);
 	}
 
-	if (raw_uncor)
-		cxl_handle_ras(&cxlds->cxlmd->dev, dport->regs.ras);
+	if (uncor_proto)
+		cxl_do_recovery(pdev, port, dport);
 }
