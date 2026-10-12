@@ -152,6 +152,10 @@ static void cxl_dport_map_ras(struct cxl_dport *dport)
 	else if (cxl_map_component_regs(map, &dport->regs.component,
 					BIT(CXL_CM_CAP_CAP_ID_RAS)))
 		dev_dbg(dev, "Failed to map RAS capability.\n");
+	else if (devm_add_action_or_reset(dport_to_host(dport),
+					 cxl_drop_ras_ptr,
+					 &dport->regs.component.ras))
+		dev_warn(dev, "failed to register RAS teardown\n");
 }
 
 /**
@@ -180,6 +184,10 @@ void devm_cxl_port_ras_setup(struct cxl_port *port)
 	if (cxl_map_component_regs(map, &port->regs,
 				   BIT(CXL_CM_CAP_CAP_ID_RAS)))
 		dev_dbg(&port->dev, "Failed to map RAS capability\n");
+	else if (devm_add_action_or_reset(&port->dev, cxl_drop_ras_ptr,
+					 &port->regs.ras))
+		dev_warn(&port->dev,
+			 "failed to register RAS teardown; CXL protocol error reporting disabled\n");
 }
 EXPORT_SYMBOL_NS_GPL(devm_cxl_port_ras_setup, "CXL");
 
@@ -204,7 +212,7 @@ void cxl_do_recovery(struct pci_dev *pdev, struct cxl_port *port, struct cxl_dpo
 		panic("CXL: UCE with unmapped RAS registers on %s (reported by %s)",
 		      dev_name(dev), dev_name(pdev ? &pdev->dev : dev));
 
-	if (cxl_handle_ras(dev, ras_base))
+	if (cxl_handle_ras(port, dport, ras_base))
 		panic("CXL: uncorrectable protocol error on %s (reported by %s)",
 		      dev_name(dev), dev_name(pdev ? &pdev->dev : dev));
 
@@ -212,23 +220,39 @@ void cxl_do_recovery(struct pci_dev *pdev, struct cxl_port *port, struct cxl_dpo
 		"CXL UCE signaled but no CXL RAS status bits set\n");
 }
 
-void cxl_handle_cor_ras(struct device *dev, void __iomem *ras_base)
+void cxl_handle_cor_ras(struct cxl_port *port, struct cxl_dport *dport, void __iomem *ras_base)
 {
 	void __iomem *addr;
+	void __iomem *mask_addr;
 	u32 status;
+	u32 mask;
 
 	if (!ras_base)
 		return;
 
 	addr = ras_base + CXL_RAS_CORRECTABLE_STATUS_OFFSET;
 	status = readl(addr);
+	if (PCI_POSSIBLE_ERROR(status))
+		return;
+
+	/* Mask out errors the device or firmware has masked but can latched */
+	mask_addr = ras_base + CXL_RAS_CORRECTABLE_MASK_OFFSET;
+	mask = readl(mask_addr);
+	if (PCI_POSSIBLE_ERROR(mask))
+		return;
+	status &= ~mask;
+
 	if (status & CXL_RAS_CORRECTABLE_STATUS_MASK) {
 		writel(status & CXL_RAS_CORRECTABLE_STATUS_MASK, addr);
-		if (is_cxl_memdev(dev))
-			trace_cxl_aer_correctable_error(to_cxl_memdev(dev),
+		if (is_cxl_endpoint(port))
+			trace_cxl_aer_correctable_error(to_cxl_memdev(port->uport_dev),
 							status);
+		else if (dport)
+			trace_cxl_port_aer_correctable_error(dport->dport_dev,
+							     status);
 		else
-			trace_cxl_port_aer_correctable_error(dev, status);
+			trace_cxl_port_aer_correctable_error(port->uport_dev,
+							     status);
 	}
 }
 
@@ -253,11 +277,13 @@ static void header_log_copy(void __iomem *ras_base, u32 *log)
  * Log the state of the RAS status registers and prepare them to log the
  * next error status. Return 1 if reset needed.
  */
-bool cxl_handle_ras(struct device *dev, void __iomem *ras_base)
+bool cxl_handle_ras(struct cxl_port *port, struct cxl_dport *dport, void __iomem *ras_base)
 {
 	u32 hl[CXL_HEADERLOG_TRACE_SIZE_U32] = {};
 	void __iomem *addr;
+	void __iomem *mask_addr;
 	u32 status;
+	u32 mask;
 	u32 fe;
 
 	if (!ras_base)
@@ -265,6 +291,16 @@ bool cxl_handle_ras(struct device *dev, void __iomem *ras_base)
 
 	addr = ras_base + CXL_RAS_UNCORRECTABLE_STATUS_OFFSET;
 	status = readl(addr);
+	if (PCI_POSSIBLE_ERROR(status))
+		return true;
+
+	/* Mask out errors the device or firmware has masked but can latched */
+	mask_addr = ras_base + CXL_RAS_UNCORRECTABLE_MASK_OFFSET;
+	mask = readl(mask_addr);
+	if (PCI_POSSIBLE_ERROR(mask))
+		return true;
+	status &= ~mask;
+
 	if (!(status & CXL_RAS_UNCORRECTABLE_STATUS_MASK))
 		return false;
 
@@ -280,11 +316,24 @@ bool cxl_handle_ras(struct device *dev, void __iomem *ras_base)
 	}
 
 	header_log_copy(ras_base, hl);
-	if (is_cxl_memdev(dev))
-		trace_cxl_aer_uncorrectable_error(to_cxl_memdev(dev),
+	if (is_cxl_endpoint(port))
+		trace_cxl_aer_uncorrectable_error(to_cxl_memdev(port->uport_dev),
 						  status, fe, hl);
+	else if (dport)
+		trace_cxl_port_aer_uncorrectable_error(dport->dport_dev,
+						       status, fe, hl);
 	else
-		trace_cxl_port_aer_uncorrectable_error(dev, status, fe, hl);
+		trace_cxl_port_aer_uncorrectable_error(port->uport_dev,
+						       status, fe, hl);
+	/*
+	 * Log to the console before the status register is cleared.  panic()
+	 * does not flush the ftrace ring buffer by default, so the trace event
+	 * above may be lost if the caller panics immediately after return.
+	 * The console message is a last-resort record of the error identity.
+	 */
+	dev_err(dport ? dport->dport_dev : port->uport_dev,
+		"CXL uncorrectable protocol error: status 0x%08x first_error 0x%08x\n",
+		status, fe);
 	writel(status & CXL_RAS_UNCORRECTABLE_STATUS_MASK, addr);
 
 	return true;
@@ -312,7 +361,7 @@ pci_ers_result_t cxl_error_detected(struct pci_dev *pdev,
 		 * state. Any uncorrectable error bit set in the CXL RAS
 		 * status register triggers a panic below.
 		 */
-		ue = cxl_handle_ras(port->uport_dev, to_ras_base(port, NULL));
+		ue = cxl_handle_ras(port, NULL, to_ras_base(port, NULL));
 	}
 
 	/*
@@ -344,10 +393,8 @@ EXPORT_SYMBOL_NS_GPL(cxl_error_detected, "CXL");
 void cxl_handle_proto_error(struct pci_dev *pdev, struct cxl_port *port,
 			    struct cxl_dport *dport, int severity)
 {
-	struct device *dev = dport ? dport->dport_dev : port->uport_dev;
-
 	if (severity == AER_CORRECTABLE)
-		cxl_handle_cor_ras(dev, to_ras_base(port, dport));
+		cxl_handle_cor_ras(port, dport, to_ras_base(port, dport));
 	else
 		cxl_do_recovery(pdev, port, dport);
 }

@@ -291,7 +291,7 @@ static void cxl_handle_rdport_errors(struct cxl_port *port,
 	 * CXL RAS trace events carry the Downstream Port identity instead.
 	 */
 	if (cor_proto)
-		cxl_handle_cor_ras(dport->dport_dev, to_ras_base(port, dport));
+		cxl_handle_cor_ras(port, dport, to_ras_base(port, dport));
 
 	if (uncor_proto)
 		cxl_do_recovery(NULL, port, dport);
