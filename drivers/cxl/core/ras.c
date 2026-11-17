@@ -156,6 +156,10 @@ static void cxl_dport_map_ras(struct cxl_dport *dport)
  */
 void devm_cxl_dport_ras_setup(struct cxl_dport *dport)
 {
+	/* The devm host outlives the EP, so keep the first mapping */
+	if (dport->regs.component.ras)
+		return;
+
 	dport->reg_map.host = dport_to_host(dport);
 	cxl_dport_map_ras(dport);
 }
@@ -163,9 +167,6 @@ void devm_cxl_dport_ras_setup(struct cxl_dport *dport)
 void devm_cxl_dport_rch_ras_setup(struct cxl_dport *dport)
 {
 	struct pci_host_bridge *host_bridge;
-
-	if (!dev_is_pci(dport->dport_dev))
-		return;
 
 	devm_cxl_dport_ras_setup(dport);
 
