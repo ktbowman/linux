@@ -1966,7 +1966,8 @@ EXPORT_SYMBOL_NS_GPL(cxl_mem_find_port, "CXL");
 
 /**
  * cxl_pci_find_dport - find the dport of @port that @pdev is below
- * @pdev: PCI device below the dport
+ * @pdev: PCI device below the dport, or the dport device itself when it
+ *	  is a Downstream Switch Port or a Root Port
  * @port: port to search, typically from cxl_pci_find_port()
  *
  * Context: Caller must hold the cxl_port_dport_host() lock of @port, and
@@ -1975,8 +1976,17 @@ EXPORT_SYMBOL_NS_GPL(cxl_mem_find_port, "CXL");
 struct cxl_dport *cxl_pci_find_dport(struct pci_dev *pdev,
 				     struct cxl_port *port)
 {
+	struct device *dport_dev;
+
 	device_lock_assert(cxl_port_dport_host(port));
-	return cxl_find_dport_by_dev(port, pdev->dev.parent);
+
+	if (pci_pcie_type(pdev) == PCI_EXP_TYPE_DOWNSTREAM ||
+	    pci_pcie_type(pdev) == PCI_EXP_TYPE_ROOT_PORT)
+		dport_dev = &pdev->dev;
+	else
+		dport_dev = pdev->dev.parent;
+
+	return cxl_find_dport_by_dev(port, dport_dev);
 }
 EXPORT_SYMBOL_NS_GPL(cxl_pci_find_dport, "CXL");
 
