@@ -11,10 +11,70 @@
 #include <linux/spinlock.h>
 #include <linux/wait_bit.h>
 #include <linux/workqueue.h>
+#include <linux/xarray.h>
 #include "../pci.h"
 #include "aer_cxl.h"
 
 #define CXL_ERROR_SOURCES_MAX          128
+
+/*
+ * RCECs Internal Error reporting is enabled by unmasking INTN. Keyed by SBDF.
+ * Written from cxl_core at unmask time, read locklessly from the AER IRQ
+ * thread.
+ */
+static DEFINE_XARRAY(cxl_enrolled_rcecs);
+
+static unsigned long rcec_key(struct pci_dev *rcec)
+{
+	return ((unsigned long)pci_domain_nr(rcec->bus) << 16) |
+	       PCI_DEVID(rcec->bus->number, rcec->devfn);
+}
+
+/**
+ * cxl_enroll_rcec - Record an RCEC that CXL intends to own
+ * @rcec: RCEC to record before its Internal Error reporting is enabled
+ *
+ * Called by cxl_core before the unmask, so the index holds exactly the
+ * RCECs CXL intends to own and the unmask follows enrollment.
+ *
+ * Return: 0 on success, negative errno on failure.
+ */
+int cxl_enroll_rcec(struct pci_dev *rcec)
+{
+	return xa_err(xa_store(&cxl_enrolled_rcecs, rcec_key(rcec), rcec,
+			       GFP_KERNEL));
+}
+EXPORT_SYMBOL_FOR_MODULES(cxl_enroll_rcec, "cxl_core");
+
+/**
+ * cxl_unenroll_rcec_all - Drop every enrolled RCEC
+ *
+ * Called from cxl_core module exit. The whole set is going away, so this
+ * drains the index rather than unenrolling a single device.
+ */
+void cxl_unenroll_rcec_all(void)
+{
+	struct pci_dev *rcec;
+	unsigned long index;
+
+	xa_for_each(&cxl_enrolled_rcecs, index, rcec)
+		xa_erase(&cxl_enrolled_rcecs, index);
+}
+EXPORT_SYMBOL_FOR_MODULES(cxl_unenroll_rcec_all, "cxl_core");
+
+/**
+ * is_cxl_enrolled_rcec - Did CXL enroll this RCEC by unmasking its INTN?
+ * @pdev: device to test
+ *
+ * Answers enrollment provenance, not a static CXL capability: an RCEC has no
+ * Flex Bus DVSEC to advertise one.
+ *
+ * Return: true if @pdev is an RCEC in the enrolled set, false otherwise.
+ */
+bool is_cxl_enrolled_rcec(struct pci_dev *pdev)
+{
+	return xa_load(&cxl_enrolled_rcecs, rcec_key(pdev)) != NULL;
+}
 
 static struct cxl_proto_err_kfifo {
 	struct work_struct *work;
@@ -54,16 +114,17 @@ bool is_cxl_error(struct pci_dev *pdev, struct aer_err_info *info)
 		return false;
 
 	switch (pci_pcie_type(pdev)) {
+	case PCI_EXP_TYPE_RC_EC:
+		/* RCEC lacks a Flex Bus DVSEC, so use CXL enrollment instead */
+		return is_cxl_enrolled_rcec(pdev);
 	case PCI_EXP_TYPE_ENDPOINT:
 	case PCI_EXP_TYPE_ROOT_PORT:
 	case PCI_EXP_TYPE_UPSTREAM:
 	case PCI_EXP_TYPE_DOWNSTREAM:
-		break;
+		return info->is_cxl;
 	default:
 		return false;
 	}
-
-	return is_aer_internal_error(info);
 }
 
 /**

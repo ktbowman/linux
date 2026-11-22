@@ -102,6 +102,10 @@ void cxl_register_proto_err_work(struct work_struct *work,
 void for_each_cxl_proto_err(struct cxl_proto_err_work_data *wd,
 			    cxl_proto_err_fn_t fn);
 void cxl_unregister_proto_err_work(void);
+
+int cxl_enroll_rcec(struct pci_dev *rcec);
+void cxl_unenroll_rcec_all(void);
+bool is_cxl_enrolled_rcec(struct pci_dev *pdev);
 #endif
 
 void pci_print_aer(struct pci_dev *dev, int aer_severity,

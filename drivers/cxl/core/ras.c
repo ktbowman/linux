@@ -153,21 +153,6 @@ void devm_cxl_dport_ras_setup(struct cxl_dport *dport)
 	cxl_dport_map_ras(dport);
 }
 
-void devm_cxl_dport_rch_ras_setup(struct cxl_dport *dport)
-{
-	struct pci_host_bridge *host_bridge;
-
-	devm_cxl_dport_ras_setup(dport);
-
-	host_bridge = to_pci_host_bridge(dport->dport_dev);
-	if (!host_bridge->native_aer)
-		return;
-
-	cxl_dport_map_rch_aer(dport);
-	cxl_disable_rch_root_ints(dport);
-}
-EXPORT_SYMBOL_NS_GPL(devm_cxl_dport_rch_ras_setup, "CXL");
-
 void devm_cxl_port_ras_setup(struct cxl_port *port)
 {
 	struct cxl_register_map *map = &port->reg_map;
@@ -457,4 +442,5 @@ void cxl_ras_exit(void)
 {
 	cxl_unregister_proto_err_work();
 	cxl_cper_unregister_prot_err_work();
+	cxl_unenroll_rcec_all();
 }
