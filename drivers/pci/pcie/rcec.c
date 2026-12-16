@@ -146,6 +146,111 @@ void pcie_walk_rcec(struct pci_dev *rcec, int (*cb)(struct pci_dev *, void *),
 	walk_rcec(walk_rcec_helper, &rcec_data);
 }
 
+struct find_rcec_data {
+	struct pci_dev *rciep;	/* RCiEP we are resolving */
+	struct pci_dev *rcec;	/* resolved RCEC, or NULL */
+};
+
+/*
+ * rcec_covers_rciep_bus - Does @rcec's Endpoint Association range cover
+ * @rciep's bus?
+ *
+ * rcec_assoc_rciep()'s "different bus => associated" shortcut is only valid
+ * for callers (walk_rcec()) that have already restricted the candidate set to
+ * the RCEC's [nextbusn, lastbusn] range. find_rcec_for_rciep() walks every
+ * root bus in the domain, so it has to apply the range gate itself before
+ * trusting that shortcut. Otherwise an RCiEP could match an RCEC whose EA
+ * range does not cover the RCiEP's bus.
+ */
+static bool rcec_covers_rciep_bus(struct pci_dev *rcec, struct pci_dev *rciep)
+{
+	u8 nextbusn = rcec->rcec_ea->nextbusn;
+	u8 lastbusn = rcec->rcec_ea->lastbusn;
+	u8 busn = rciep->bus->number;
+
+	/* Same bus is resolved by the EA bitmap, not the bus range. */
+	if (rcec->bus->number == busn)
+		return true;
+
+	/*
+	 * No extended bus range, so association is limited to the RCEC's
+	 * own bus (PCIe 5.0-1, 7.9.10.3).
+	 */
+	if (nextbusn == 0xff && lastbusn == 0x00)
+		return false;
+
+	return busn >= nextbusn && busn <= lastbusn;
+}
+
+/*
+ * Callback for pci_walk_bus_locked(). Record the first RCEC whose RCEC
+ * Endpoint Association covers @rciep, using the same rule as
+ * rcec_assoc_rciep().
+ *
+ * Runs with pci_bus_sem held for read, so it must not call pci_walk_bus()
+ * or pci_find_bus(). Take a reference on the match here so it stays valid
+ * after the lock is dropped.
+ */
+static int find_rcec_for_rciep(struct pci_dev *dev, void *data)
+{
+	struct find_rcec_data *fd = data;
+
+	if (pci_pcie_type(dev) != PCI_EXP_TYPE_RC_EC)
+		return 0;
+
+	if (!dev->rcec_ea)
+		return 0;
+
+	if (!rcec_covers_rciep_bus(dev, fd->rciep))
+		return 0;
+
+	if (rcec_assoc_rciep(dev, fd->rciep)) {
+		fd->rcec = pci_dev_get(dev);
+		return 1;	/* stop the bus walk */
+	}
+	return 0;
+}
+
+/**
+ * pci_rciep_to_rcec - Find the RCEC associated with an RCiEP.
+ * @rciep: Root Complex Integrated Endpoint (PCI_EXP_TYPE_RC_END).
+ *
+ * Find the RCEC whose RCEC Endpoint Association (cached at enumeration in
+ * rcec_ea) covers @rciep. This is read-only and does not depend on
+ * pcie_link_rcec() having populated pdev->rcec, so it is valid regardless of
+ * enumeration or driver-bind ordering.
+ *
+ * Return: the RCEC with its reference count incremented, or NULL if none is
+ * found. The caller must drop the reference with pci_dev_put().
+ */
+struct pci_dev *pci_rciep_to_rcec(struct pci_dev *rciep)
+{
+	struct find_rcec_data fd = { .rciep = rciep };
+	struct pci_bus *bus;
+
+	if (pci_pcie_type(rciep) != PCI_EXP_TYPE_RC_END)
+		return NULL;
+
+	/*
+	 * The RCEC may sit under a different host bridge in the same domain.
+	 * Hold pci_bus_sem for read across the whole search. Dropping it
+	 * between pci_find_next_bus() and pci_walk_bus() lets a host bridge
+	 * removal free @bus.
+	 */
+	down_read(&pci_bus_sem);
+	list_for_each_entry(bus, &pci_root_buses, node) {
+		if (pci_domain_nr(bus) != pci_domain_nr(rciep->bus))
+			continue;
+		pci_walk_bus_locked(bus, find_rcec_for_rciep, &fd);
+		if (fd.rcec)
+			break;
+	}
+	up_read(&pci_bus_sem);
+
+	return fd.rcec;
+}
+EXPORT_SYMBOL_FOR_MODULES(pci_rciep_to_rcec, "cxl_core");
+
 void pci_rcec_init(struct pci_dev *dev)
 {
 	struct rcec_ea *rcec_ea;

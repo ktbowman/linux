@@ -3,7 +3,9 @@
 
 #include <linux/types.h>
 #include <linux/aer.h>
+#include <linux/pm_runtime.h>
 #include "cxl.h"
+#include "cxlpci.h"
 #include "core.h"
 #include "cxlmem.h"
 
@@ -70,6 +72,96 @@ void cxl_disable_rch_root_ints(struct cxl_dport *dport)
 	aer_cmd &= ~aer_cmd_mask;
 	writel(aer_cmd, aer_base + PCI_ERR_ROOT_COMMAND);
 }
+
+/**
+ * cxl_rch_enroll_rcec - Enroll the RCEC of @rciep
+ * @rciep: the RCD, whose associated RCEC is enrolled
+ *
+ * Called from the cxl_pci probe, which holds the RCD's device lock, not the
+ * Downstream Port host lock the AER consumer takes after pci_bus_sem.
+ *
+ * Enrollment is separate from the unmask in cxl_rch_unmask_rcec() so that
+ * is_cxl_error() recognizes the RCEC before its INTN is live. The unmask
+ * waits until the RCRB is mapped, otherwise an error signalled in between
+ * would be dropped by cxl_rch_get_aer_info() with no record.
+ */
+void cxl_rch_enroll_rcec(struct pci_dev *rciep)
+{
+	/*
+	 * rciep->rcec is set by the RCEC's portdrv probe, which is not ordered
+	 * against this probe. Resolve from the enumeration-cached association.
+	 */
+	struct pci_dev *rcec __free(pci_dev_put) = pci_rciep_to_rcec(rciep);
+	if (!rcec) {
+		pci_warn(rciep,
+			 "CXL: No associated RCEC found, internal errors not unmasked\n");
+		return;
+	}
+
+	if (!pcie_aer_is_native(rcec))
+		return;
+
+	if (cxl_enroll_rcec(rcec))
+		pci_warn(rcec, "CXL: Failed to enroll RCEC, internal errors not unmasked\n");
+}
+EXPORT_SYMBOL_NS_GPL(cxl_rch_enroll_rcec, "CXL");
+
+/**
+ * cxl_rch_unmask_rcec - Unmask the INTN of the RCEC associated with @rciep
+ * @rciep: the RCD, whose associated RCEC has its INTN unmasked
+ *
+ * Called from the Endpoint Port probe after the RCRB is mapped, so an error
+ * signalled from here on has a RAS base to read.
+ *
+ * Not re-masked on RCD unbind: the RCEC outlives the RCD and may still serve
+ * others.
+ */
+void cxl_rch_unmask_rcec(struct pci_dev *rciep)
+{
+	struct pci_dev *rcec __free(pci_dev_put) = pci_rciep_to_rcec(rciep);
+
+	if (!rcec)
+		return;
+
+	if (!pcie_aer_is_native(rcec))
+		return;
+
+	if (!is_cxl_enrolled_rcec(rcec))
+		return;
+
+	ACQUIRE(pm_runtime_active_try_enabled, pm)(&rcec->dev);
+	if (PM_RUNTIME_ACQUIRE_ERR(&pm)) {
+		pci_warn(rcec, "CXL: RCEC not active, internal errors not unmasked\n");
+		return;
+	}
+
+	pci_dev_lock(rcec);
+	pci_aer_unmask_internal_errors(rcec);
+	pci_save_state(rcec);
+	pci_dev_unlock(rcec);
+	pci_info(rcec, "CXL: Internal errors unmasked\n");
+}
+EXPORT_SYMBOL_NS_GPL(cxl_rch_unmask_rcec, "CXL");
+
+/*
+ * RCH RAS setup lives here alongside the AER mapping helpers it drives. The
+ * RCRB is not mapped until the cxl_pci driver attaches to the RCIeP, so this
+ * runs from the Endpoint Port probe rather than at dport add time.
+ */
+void devm_cxl_dport_rch_ras_setup(struct cxl_dport *dport)
+{
+	struct pci_host_bridge *host_bridge;
+
+	devm_cxl_dport_ras_setup(dport);
+
+	host_bridge = to_pci_host_bridge(dport->dport_dev);
+	if (!host_bridge->native_aer)
+		return;
+
+	cxl_dport_map_rch_aer(dport);
+	cxl_disable_rch_root_ints(dport);
+}
+EXPORT_SYMBOL_NS_GPL(devm_cxl_dport_rch_ras_setup, "CXL");
 
 /*
  * Copy the AER capability registers using 32 bit read accesses.

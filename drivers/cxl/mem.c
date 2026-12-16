@@ -175,6 +175,18 @@ static int cxl_mem_probe(struct device *dev)
 			return rc;
 	}
 
+	/*
+	 * RCH: unmask RCEC internal errors now that endpoint_parent is no
+	 * longer locked.  cxl_rch_unmask_rcec() takes pci_dev_lock(rcec),
+	 * and holding device_lock(endpoint_parent) across that call inverts
+	 * the lock order against the AER kfifo consumer which takes
+	 * pci_bus_sem -> device_lock(uport_dev).  The RCRB is fully mapped
+	 * by devm_cxl_add_endpoint() above, so dport->regs.dport_aer is
+	 * valid before the unmask runs.
+	 */
+	if (dport && dport->rch && dev_is_pci(cxlmd->dev.parent))
+		cxl_rch_unmask_rcec(to_pci_dev(cxlmd->dev.parent));
+
 	if (cxlmd->attach) {
 		rc = cxlmd->attach->probe(cxlmd);
 		if (rc)
