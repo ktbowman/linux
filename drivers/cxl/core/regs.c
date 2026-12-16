@@ -4,6 +4,7 @@
 #include <linux/device.h>
 #include <linux/slab.h>
 #include <linux/pci.h>
+#include <linux/aer.h>
 #include <cxl/pci.h>
 #include <cxlmem.h>
 #include <cxlpci.h>
@@ -499,6 +500,9 @@ EXPORT_SYMBOL_NS_GPL(cxl_setup_regs, "CXL");
 
 u16 cxl_rcrb_to_aer(struct device *dev, resource_size_t rcrb)
 {
+	resource_size_t ext_rcrb = rcrb + PCI_CFG_SPACE_SIZE;
+	size_t ext_size = SZ_4K - PCI_CFG_SPACE_SIZE;
+	int ttl = (PCI_CFG_SPACE_EXP_SIZE - PCI_CFG_SPACE_SIZE) / 8;
 	void __iomem *addr;
 	u16 offset = 0;
 	u32 cap_hdr;
@@ -506,29 +510,58 @@ u16 cxl_rcrb_to_aer(struct device *dev, resource_size_t rcrb)
 	if (WARN_ON_ONCE(rcrb == CXL_RESOURCE_NONE))
 		return 0;
 
-	if (!request_mem_region(rcrb, SZ_4K, dev_name(dev)))
+	/*
+	 * Only the extended capability list is read here. Request just that
+	 * window: the standard config space below 0x100 holds the persistent
+	 * rcd_pcie_cap reservation taken by cxl_dport_map_rcd_linkcap(), and
+	 * requesting the whole RCRB would collide with it and fail.
+	 */
+	if (!request_mem_region(ext_rcrb, ext_size, dev_name(dev)))
 		return 0;
 
-	addr = ioremap(rcrb, SZ_4K);
+	addr = ioremap(ext_rcrb, ext_size);
 	if (!addr)
 		goto out;
 
-	cap_hdr = readl(addr + offset);
-	while (PCI_EXT_CAP_ID(cap_hdr) != PCI_EXT_CAP_ID_ERR) {
+	/*
+	 * The RCRB begins with a Type 1 configuration header and standard
+	 * capabilities; the extended capability list starts at 0x100, which
+	 * is offset 0 of the window mapped above. Walk it looking for the AER
+	 * capability.
+	 *
+	 * Offset 0 terminates the list. Bound the walk by iteration count and
+	 * by offset as well, because the chain is a linked list that need not
+	 * be monotonic: a malformed chain can cycle forever, or point back
+	 * below PCI_CFG_SPACE_SIZE into standard config space, where a dword
+	 * whose low word happens to be PCI_EXT_CAP_ID_ERR would otherwise be
+	 * accepted as the AER capability.
+	 */
+	offset = PCI_CFG_SPACE_SIZE;
+	cap_hdr = readl(addr);
+	while (ttl-- > 0 && PCI_EXT_CAP_ID(cap_hdr) != PCI_EXT_CAP_ID_ERR) {
 		offset = PCI_EXT_CAP_NEXT(cap_hdr);
 
-		/* Offset 0 terminates capability list. */
-		if (!offset)
+		if (!offset || offset < PCI_CFG_SPACE_SIZE ||
+		    offset > SZ_4K - PCIE_AER_CAP_HW_SIZE)
 			break;
-		cap_hdr = readl(addr + offset);
+		cap_hdr = readl(addr + offset - PCI_CFG_SPACE_SIZE);
 	}
 
-	if (offset)
+	/*
+	 * The caller maps PCIE_AER_CAP_HW_SIZE from the returned offset, which
+	 * is relative to the RCRB, so an AER capability too close to the end of
+	 * the RCRB cannot be used: it would alias into adjacent MMIO such as
+	 * the Upstream Port RCRB at rcrb + SZ_4K.
+	 */
+	if (PCI_EXT_CAP_ID(cap_hdr) == PCI_EXT_CAP_ID_ERR &&
+	    offset <= SZ_4K - PCIE_AER_CAP_HW_SIZE)
 		dev_dbg(dev, "found AER extended capability (0x%x)\n", offset);
+	else
+		offset = 0;
 
 	iounmap(addr);
 out:
-	release_mem_region(rcrb, SZ_4K);
+	release_mem_region(ext_rcrb, ext_size);
 
 	return offset;
 }
