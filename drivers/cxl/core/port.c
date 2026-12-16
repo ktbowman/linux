@@ -566,6 +566,7 @@ static void cxl_port_release(struct device *dev)
 	ida_free(&cxl_port_ida, port->id);
 
 	if (is_cxl_root(port)) {
+		put_device(port->uport_dev);
 		kfree(to_cxl_root(port));
 	} else {
 		put_device(dev->parent);
@@ -742,8 +743,17 @@ static struct cxl_port *cxl_port_alloc(struct device *uport_dev,
 			port->host_bridge = iter->uport_dev;
 		dev_dbg(uport_dev, "host-bridge: %s\n",
 			dev_name(port->host_bridge));
-	} else
+	} else {
+		/*
+		 * Root ports have no cxl_port parent; pin uport_dev so that
+		 * holding a reference on &root_port->dev is sufficient to
+		 * keep uport_dev alive.  cxl_port_dport_host() returns
+		 * uport_dev for root ports, and guard(device)(uport_dev)
+		 * in error handlers would be a use-after-free without this pin.
+		 */
+		get_device(uport_dev);
 		dev->parent = uport_dev;
+	}
 
 	ida_init(&port->decoder_ida);
 	port->hdm_end = -1;
@@ -1456,6 +1466,35 @@ static struct cxl_port *find_cxl_port_by_dport(struct device *dport_dev)
 	};
 
 	return __find_cxl_port_by_dport(&ctx);
+}
+
+/**
+ * find_cxl_port_by_dev - find the parent CXL Port of a PCI device
+ * @dev: device whose parent CXL Port is being queried
+ *
+ * Return a 'struct cxl_port' with an elevated reference if found. Use
+ * __free(put_cxl_port) to release.
+ */
+struct cxl_port *find_cxl_port_by_dev(struct device *dev)
+{
+	struct pci_dev *pdev;
+
+	if (!dev_is_pci(dev))
+		return NULL;
+
+	pdev = to_pci_dev(dev);
+
+	switch (pci_pcie_type(pdev)) {
+	case PCI_EXP_TYPE_ROOT_PORT:
+	case PCI_EXP_TYPE_DOWNSTREAM:
+		return find_cxl_port_by_dport(dev);
+	case PCI_EXP_TYPE_UPSTREAM:
+	case PCI_EXP_TYPE_ENDPOINT:
+	case PCI_EXP_TYPE_RC_END:
+		return find_cxl_port_by_uport(dev);
+	}
+
+	return NULL;
 }
 
 /*
