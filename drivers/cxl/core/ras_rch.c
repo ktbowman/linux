@@ -11,16 +11,40 @@ void cxl_dport_map_rch_aer(struct cxl_dport *dport)
 {
 	resource_size_t aer_phys;
 	struct device *host;
+	void __iomem *aer;
 	u16 aer_cap;
 
+	if (dport->regs.dport_aer)
+		return;
+
 	aer_cap = cxl_rcrb_to_aer(dport->dport_dev, dport->rcrb.base);
-	if (aer_cap) {
-		host = dport->reg_map.host;
-		aer_phys = aer_cap + dport->rcrb.base;
-		dport->regs.dport_aer =
-			devm_cxl_iomap_block(host, aer_phys,
-					     PCIE_AER_CAP_HW_SIZE);
+	if (!aer_cap)
+		return;
+
+	host = dport->reg_map.host;
+	aer_phys = aer_cap + dport->rcrb.base;
+	aer = devm_cxl_iomap_block(host, aer_phys, PCIE_AER_CAP_HW_SIZE);
+	if (!aer)
+		return;
+
+	/*
+	 * devm_add_action_or_reset() runs cxl_drop_ras_ptr() on failure, so
+	 * dport_aer is already NULL here. Release the mapping explicitly:
+	 * leaving it behind would make the next bind's cxl_rcrb_to_aer()
+	 * collide with the leaked reservation.
+	 */
+	if (devm_add_action_or_reset(host, cxl_drop_ras_ptr,
+				     &dport->regs.dport_aer)) {
+		devm_release_action(host, cxl_drop_ras_ptr,
+				    &dport->regs.dport_aer);
+		devm_iounmap(host, aer);
+		devm_release_mem_region(host, aer_phys, PCIE_AER_CAP_HW_SIZE);
+		dev_warn(dport->dport_dev,
+			 "failed to register AER teardown\n");
+		return;
 	}
+
+	dport->regs.dport_aer = aer;
 }
 
 void cxl_disable_rch_root_ints(struct cxl_dport *dport)

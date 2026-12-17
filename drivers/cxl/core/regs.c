@@ -572,31 +572,54 @@ static resource_size_t cxl_rcrb_to_linkcap(struct device *dev, struct cxl_dport 
 	void __iomem *addr;
 	u32 cap_hdr;
 	u16 offset;
+	int ttl;
 
-	if (!request_mem_region(rcrb, SZ_4K, "CXL RCRB"))
+	/*
+	 * The standard capability list lives entirely below 0x100. Request
+	 * only that window so this does not collide with the persistent AER
+	 * reservation that cxl_dport_map_rch_aer() holds on the same RCRB,
+	 * which sits at or above 0x100.
+	 */
+	if (!request_mem_region(rcrb, PCI_CFG_SPACE_SIZE, "CXL RCRB"))
 		return CXL_RESOURCE_NONE;
 
-	addr = ioremap(rcrb, SZ_4K);
+	addr = ioremap(rcrb, PCI_CFG_SPACE_SIZE);
 	if (!addr) {
 		dev_err(dev, "Failed to map region %pr\n", addr);
-		release_mem_region(rcrb, SZ_4K);
+		release_mem_region(rcrb, PCI_CFG_SPACE_SIZE);
 		return CXL_RESOURCE_NONE;
 	}
 
-	offset = FIELD_GET(PCI_RCRB_CAP_LIST_ID_MASK, readw(addr + PCI_CAPABILITY_LIST));
-	cap_hdr = readl(addr + offset);
-	while ((FIELD_GET(PCI_RCRB_CAP_HDR_ID_MASK, cap_hdr)) != PCI_CAP_ID_EXP) {
-		offset = FIELD_GET(PCI_RCRB_CAP_HDR_NEXT_MASK, cap_hdr);
-		if (offset == 0 || offset > SZ_4K) {
+	/*
+	 * The list is a linked list that need not be monotonic, so bound the
+	 * walk by iteration count as well as by offset. Every header read
+	 * must fit inside the mapped window; the terminating PCI_CAP_ID_EXP
+	 * header must additionally fit PCI_CAP_EXP_SIZEOF, because the caller
+	 * maps that much from the returned offset. That fit test is applied
+	 * only to the terminating header: a smaller capability may legally
+	 * sit above the last offset that can hold PCI_CAP_ID_EXP and chain
+	 * back down to one below it.
+	 */
+	offset = FIELD_GET(PCI_RCRB_CAP_LIST_ID_MASK,
+			   readw(addr + PCI_CAPABILITY_LIST));
+	ttl = (PCI_CFG_SPACE_SIZE - PCI_CAPABILITY_LIST) / sizeof(u32);
+	while (ttl-- > 0) {
+		if (offset < PCI_CAPABILITY_LIST ||
+		    offset > PCI_CFG_SPACE_SIZE - sizeof(u32)) {
 			offset = 0;
 			break;
 		}
+
 		cap_hdr = readl(addr + offset);
+		if (FIELD_GET(PCI_RCRB_CAP_HDR_ID_MASK, cap_hdr) == PCI_CAP_ID_EXP)
+			break;
+
+		offset = FIELD_GET(PCI_RCRB_CAP_HDR_NEXT_MASK, cap_hdr);
 	}
 
 	iounmap(addr);
-	release_mem_region(rcrb, SZ_4K);
-	if (!offset)
+	release_mem_region(rcrb, PCI_CFG_SPACE_SIZE);
+	if (!offset || offset > PCI_CFG_SPACE_SIZE - PCI_CAP_EXP_SIZEOF)
 		return CXL_RESOURCE_NONE;
 
 	return offset;
@@ -609,6 +632,15 @@ int cxl_dport_map_rcd_linkcap(struct pci_dev *pdev, struct cxl_dport *dport)
 	struct cxl_rcrb_info *ri;
 
 	ri = &dport->rcrb;
+
+	/*
+	 * Clear the cached pointer before remapping. On rebind the previous
+	 * mapping is already gone, and leaving the stale __iomem pointer in
+	 * place lets rcd_pcie_cap_emit() dereference unmapped memory when
+	 * the remap fails.
+	 */
+	dport->regs.rcd_pcie_cap = NULL;
+
 	pos = cxl_rcrb_to_linkcap(&pdev->dev, dport);
 	if (pos == CXL_RESOURCE_NONE)
 		return -ENXIO;

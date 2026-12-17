@@ -138,6 +138,20 @@ void cxl_ras_exit(void)
 	cxl_cper_unregister_prot_err_work();
 }
 
+/*
+ * Teardown helper for devm_cxl_iomap_block() mappings.  devres unmaps the
+ * IO region but the cached __iomem pointer stays stale while the port or
+ * dport driver remains bound (switch port rebind, devres group rollback).
+ * Clear it so to_ras_base() returns NULL and the RAS consumers fail closed
+ * instead of dereferencing freed MMIO.
+ */
+void cxl_drop_ras_ptr(void *data)
+{
+	void __iomem **ras = data;
+
+	*ras = NULL;
+}
+
 static void cxl_dport_map_ras(struct cxl_dport *dport)
 {
 	struct cxl_register_map *map = &dport->reg_map;
@@ -156,6 +170,9 @@ static void cxl_dport_map_ras(struct cxl_dport *dport)
  */
 void devm_cxl_dport_ras_setup(struct cxl_dport *dport)
 {
+	if (dport->regs.component.ras)
+		return;
+
 	dport->reg_map.host = dport_to_host(dport);
 	cxl_dport_map_ras(dport);
 }
