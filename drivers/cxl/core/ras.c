@@ -202,13 +202,13 @@ void cxl_do_recovery(struct pci_dev *pdev, struct cxl_port *port, struct cxl_dpo
 	/* Reached only after an AER internal error was confirmed */
 	if (!ras_base)
 		panic("CXL: UCE with unmapped RAS registers on %s (reported by %s)",
-		      dev_name(dev), dev_name(&pdev->dev));
+		      dev_name(dev), dev_name(pdev ? &pdev->dev : dev));
 
 	if (cxl_handle_ras(dev, ras_base))
 		panic("CXL: uncorrectable protocol error on %s (reported by %s)",
-		      dev_name(dev), dev_name(&pdev->dev));
+		      dev_name(dev), dev_name(pdev ? &pdev->dev : dev));
 
-	dev_dbg(&pdev->dev,
+	dev_dbg(pdev ? &pdev->dev : dev,
 		"CXL UCE signaled but no CXL RAS status bits set\n");
 }
 
@@ -298,9 +298,6 @@ pci_ers_result_t cxl_error_detected(struct pci_dev *pdev,
 
 	if (!port)
 		return PCI_ERS_RESULT_DISCONNECT;
-
-	if (is_cxl_restricted(pdev))
-		cxl_handle_rdport_errors(pdev);
 
 	scoped_guard(device, &port->dev) {
 		if (!port->dev.driver) {
@@ -405,7 +402,7 @@ static void __cxl_proto_err_work_fn(struct cxl_proto_err_work_data *wd)
 {
 	/* An RCEC AER internal error indicates an RCH Downstream Port */
 	if (pci_pcie_type(wd->pdev) == PCI_EXP_TYPE_RC_EC) {
-		pcie_walk_rcec(wd->pdev, cxl_rch_handle_error_iter, wd);
+		cxl_rch_walk_rcieps(wd->pdev, wd->severity);
 		return;
 	}
 

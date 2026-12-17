@@ -2,11 +2,25 @@
 /* Copyright(c) 2025 AMD Corporation. All rights reserved. */
 
 #include <linux/aer.h>
+#include <linux/pci.h>
 #include <linux/pm_runtime.h>
 #include "cxl.h"
 #include "cxlpci.h"
 #include "core.h"
 #include "cxlmem.h"
+
+/*
+ * Upper bound on the RCiEPs collected from one RCEC. The Endpoint
+ * Association range is typically a handful of devices, so a stack array
+ * avoids an allocation on the error path. Overflow is reported, not
+ * silently dropped.
+ */
+#define CXL_RCH_RCIEP_MAX	8
+
+struct cxl_rch_collect {
+	struct pci_dev *rciep[CXL_RCH_RCIEP_MAX];
+	int count;
+};
 
 static bool is_cxl_mem_dev(struct pci_dev *dev)
 {
@@ -217,73 +231,167 @@ static bool cxl_rch_get_aer_info(void __iomem *aer_base,
 	return true;
 }
 
-void cxl_handle_rdport_errors(struct pci_dev *pdev)
+/*
+ * Hand the Downstream Port's non-protocol AER status to the RCD's error
+ * handler, the way aer_cxl_rch.c did before the RCH handling moved here.
+ *
+ * The Downstream Port is not PCI enumerable, so it has no pci_dev and no
+ * error handler of its own. The RCD behind it is the device whose link
+ * failed, and its cxl_pci error handler is what freezes CXL.mem. Without
+ * this a Surprise Down or a DLP on the Downstream Port is read, traced and
+ * cleared, and CXL.mem stays live over a dead link.
+ *
+ * Called with the Downstream Port host lock held, so the RCD's own device
+ * lock is the only one taken here.
+ */
+static void cxl_rch_rciep_error(struct pci_dev *pdev, int severity)
 {
-	struct aer_capability_regs aer_regs, uncor_regs;
-	u32 cor_status, cor_mask, raw_uncor, print_uncor;
+	const struct pci_error_handlers *err_handler;
+
+	guard(device)(&pdev->dev);
+
+	err_handler = pdev->driver ? pdev->driver->err_handler : NULL;
+	if (!err_handler)
+		return;
+
+	if (severity == AER_CORRECTABLE) {
+		if (err_handler->cor_error_detected)
+			err_handler->cor_error_detected(pdev);
+	} else if (err_handler->error_detected) {
+		if (severity == AER_NONFATAL)
+			err_handler->error_detected(pdev, pci_channel_io_normal);
+		else if (severity == AER_FATAL)
+			err_handler->error_detected(pdev, pci_channel_io_frozen);
+	}
+}
+
+static void cxl_handle_rdport_errors(struct cxl_port *port,
+				     struct cxl_dport *dport,
+				     struct aer_capability_regs *aer_regs,
+				     int severity)
+{
+	u32 cor_status, cor_mask, raw_uncor;
 	u32 cor_proto, uncor_proto;
-	struct cxl_dport *dport;
 
-	struct cxl_port *port __free(put_cxl_port) =
-		cxl_pci_find_port(pdev);
-	if (!port)
-		return;
-
-	/*
-	 * The dport may have been freed since the lookup above, so take the
-	 * lock that pins it and find it again.
-	 */
-	guard(device)(cxl_port_dport_host(port));
-
-	dport = cxl_pci_find_dport(pdev, port);
-	if (!dport)
-		return;
-
-	if (!cxl_rch_get_aer_info(dport->regs.dport_aer, &aer_regs))
-		return;
-
-	/* pci_print_aer() modifies aer_regs status. Make copy for UCE */
-	uncor_regs = aer_regs;
-	cor_status = uncor_regs.cor_status;
-	cor_mask = uncor_regs.cor_mask;
-	raw_uncor = uncor_regs.uncor_status & ~uncor_regs.uncor_mask;
-	print_uncor = raw_uncor;
+	cor_status = aer_regs->cor_status;
+	cor_mask = aer_regs->cor_mask;
+	raw_uncor = aer_regs->uncor_status & ~aer_regs->uncor_mask;
 
 	/*
 	 * Only internal errors carry a CXL protocol error (CXL r4.0 12.2.1.1);
-	 * all bits are still logged and cleared, only dispatch is narrowed.
+	 * all bits are still cleared by the caller, only dispatch is narrowed.
 	 */
 	cor_proto = cor_status & ~cor_mask & PCI_ERR_COR_INTERNAL;
 	uncor_proto = raw_uncor & PCI_ERR_UNC_INTN;
 
-	/* Handle CE and UCE errors independently, in the same pass */
-	if (cor_status & ~cor_mask) {
-		pci_print_aer(pdev, AER_CORRECTABLE, &aer_regs);
-
-		if (cor_proto)
-			cxl_handle_proto_error(pdev, port, dport,
-					       AER_CORRECTABLE);
-	}
-
-	if (print_uncor) {
-		int severity = (print_uncor & uncor_regs.uncor_severity) ?
-			       AER_FATAL : AER_NONFATAL;
-
-		uncor_regs.uncor_status = print_uncor;
-		pci_print_aer(pdev, severity, &uncor_regs);
-	}
+	/*
+	 * The Downstream Port is not PCI enumerable, so there is no pci_dev
+	 * to hand to pci_print_aer(). Logging against the RCiEP would make
+	 * the record indistinguishable from the RCiEP's own AER errors. The
+	 * CXL RAS trace events carry the Downstream Port identity instead.
+	 */
+	if (cor_proto)
+		cxl_handle_cor_ras(dport->dport_dev, to_ras_base(port, dport));
 
 	if (uncor_proto)
-		cxl_do_recovery(pdev, port, dport);
+		cxl_do_recovery(NULL, port, dport);
 }
 
-int cxl_rch_handle_error_iter(struct pci_dev *pdev, void *data)
+/*
+ * Each RCiEP owns a unique RCH Downstream Port, so every RCiEP the walk
+ * yields is handled.
+ *
+ * Called with the Downstream Port host lock held, after pci_bus_sem has
+ * been released by the walk.
+ */
+static void cxl_rch_rciep_dport(struct pci_dev *pdev, struct cxl_port *port,
+				int severity)
 {
+	struct aer_capability_regs aer_regs;
+	struct cxl_dport *dport;
+	u32 cor_other, uncor_other;
+
+	dport = cxl_pci_find_dport(pdev, port);
+	if (!dport)
+		return;
+	if (!cxl_rch_get_aer_info(dport->regs.dport_aer, &aer_regs))
+		return;
+
+	cxl_handle_rdport_errors(port, dport, &aer_regs, severity);
+
+	/*
+	 * Anything that is not a CXL protocol error belongs to the RCD's
+	 * link, not to CXL RAS. Dispatch it to the RCD's error handler so a
+	 * fatal link error still freezes CXL.mem.
+	 */
+	cor_other = aer_regs.cor_status & ~aer_regs.cor_mask &
+		    ~PCI_ERR_COR_INTERNAL;
+	uncor_other = aer_regs.uncor_status & ~aer_regs.uncor_mask &
+		      ~PCI_ERR_UNC_INTN;
+
+	if (cor_other)
+		cxl_rch_rciep_error(pdev, AER_CORRECTABLE);
+	if (uncor_other)
+		cxl_rch_rciep_error(pdev, severity);
+}
+
+/*
+ * Collect the RCiEPs behind @rcec. Runs under pci_bus_sem read, so it
+ * takes pci_dev references only and no CXL device lock. The host lock is
+ * taken by the caller once the walk returns.
+ */
+static int cxl_rch_collect_rciep(struct pci_dev *pdev, void *data)
+{
+	struct cxl_rch_collect *collect = data;
+
 	if (!is_cxl_mem_dev(pdev))
 		return 0;
 
-	/* RCH Downstream Port, located through the RCD */
-	cxl_handle_rdport_errors(pdev);
+	if (collect->count == CXL_RCH_RCIEP_MAX) {
+		dev_warn_ratelimited(&pdev->dev,
+				     "CXL: more than %d RCiEPs behind one RCEC, errors on the rest are not handled\n",
+				     CXL_RCH_RCIEP_MAX);
+		return 0;
+	}
 
+	collect->rciep[collect->count++] = pci_dev_get(pdev);
 	return 0;
+}
+
+void cxl_rch_walk_rcieps(struct pci_dev *rcec, int severity)
+{
+	struct cxl_rch_collect collect = {};
+	struct cxl_port *port __free(put_cxl_port) = NULL;
+	int i;
+
+	pcie_walk_rcec(rcec, cxl_rch_collect_rciep, &collect);
+
+	if (!collect.count)
+		return;
+
+	/*
+	 * Key the port lookup on the first collected RCiEP, not on the RCEC.
+	 * The RCEC Association capability allows an RCEC to sit under a
+	 * different PCI host bridge than its associated RCiEPs (PCIe 7.9.10).
+	 * pci_rciep_to_rcec() documents this explicitly. When that happens,
+	 * cxl_pci_find_port(rcec) keys on rcec->dev.parent (the non-CXL host
+	 * bridge) and returns NULL, silently dropping all RCH Downstream Port
+	 * errors. An RCiEP's parent is always the CXL host bridge registered
+	 * as an RCH dport, so keying on the RCiEP is reliable regardless of
+	 * where the RCEC sits in the topology.
+	 */
+	port = cxl_pci_find_port(collect.rciep[0]);
+	if (!port) {
+		for (i = 0; i < collect.count; i++)
+			pci_dev_put(collect.rciep[i]);
+		return;
+	}
+
+	guard(device)(cxl_port_dport_host(port));
+
+	for (i = 0; i < collect.count; i++) {
+		struct pci_dev *rciep __free(pci_dev_put) = collect.rciep[i];
+
+		cxl_rch_rciep_dport(rciep, port, severity);
+	}
 }
